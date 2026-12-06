@@ -52,6 +52,16 @@ public final class MessageStore {
         return missing;
     }
 
+    /** Search the index: items whose text or author contains 'term' (case-insensitive), in order. */
+    public synchronized List<ChatItem> search(String term) {
+        String t = term.toLowerCase();
+        List<ChatItem> found = new ArrayList<>();
+        for (ChatItem i : ordered) {
+            if (i.text.toLowerCase().contains(t) || i.authorNick.toLowerCase().contains(t)) found.add(i);
+        }
+        return found;
+    }
+
     public synchronized void clear() {
         byId.clear();
         ordered.clear();

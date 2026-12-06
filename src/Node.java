@@ -25,45 +25,57 @@ public final class Node {
     static final long HEARTBEAT_MS = 1000;
     static final long PEER_GOSSIP_MS = 5000;
     static final long DEAD_PING_MS = 5000;
-    static final int SYNC_BATCH = 100;      // max msgIds requested in one SYNC_REQ
+    static final int SYNC_BATCH = 100; // max msgIds requested in one SYNC_REQ
 
     final String uuid = UUID.randomUUID().toString();
     final String nick;
     final Transport transport;
     final PeerTable peers = new PeerTable();
     final MessageStore store = new MessageStore();
-    final Set<String> blocked = ConcurrentHashMap.newKeySet();   // simulated partition
+    final Set<String> blocked = ConcurrentHashMap.newKeySet(); // simulated partition
     final InetSocketAddress bootstrap;
+    final String network; // chat network name
+    Discovery discovery; // null if multicast unavailable
 
     private final AtomicLong nextSeq = new AtomicLong(1);
     private long lamport = 0;                                   // guarded by 'this'
     private final ScheduledExecutorService timer = Executors.newScheduledThreadPool(1);
     private volatile ScheduledFuture<?> robotTask;
 
-    Node(int port, String nick, InetSocketAddress bootstrap) throws Exception {
+    Node(int port, String nick, InetSocketAddress bootstrap, String network) throws Exception {
         this.nick = Envelope.sanitize(nick);
         this.transport = new Transport(port);
         this.bootstrap = bootstrap;
+        this.network = Envelope.sanitize(network);
     }
 
     // ------------------------------------------------------------------ lifecycle
 
     void start() {
         transport.start(this::handle);
+        try {
+            discovery = new Discovery();
+            discovery.start(this::onDiscover);
+        } catch (Exception e) {
+            log("! network discovery unavailable (" + e.getMessage() + ") - use a bootstrap address");
+        }
         timer.scheduleAtFixedRate(this::safeTick, HEARTBEAT_MS, HEARTBEAT_MS, TimeUnit.MILLISECONDS);
         log("* node " + nick + "#" + uuid.substring(0, 8) + " listening on UDP port " + transport.localPort());
         log("* full id: " + uuid);
+        log("* chat network: '" + network + "'");
         if (bootstrap != null) {
             log("* joining via " + bootstrap);
             send(Envelope.Type.HELLO, "", bootstrap);
-        } else {
-            log("* started a new network (others can join via this node's address)");
+        } else if (discovery != null) {
+            log("* no bootstrap given - searching the local network for '" + network + "'...");
+            discover();
         }
         log("* type /help for commands");
     }
 
     void quit() {
         for (PeerTable.Peer p : peers.alive()) send(Envelope.Type.BYE, "", p.addr);
+        if (discovery != null) discovery.close();
         timer.shutdownNow();
         transport.close();
     }
@@ -94,15 +106,32 @@ public final class Node {
             for (PeerTable.Peer p : peers.alive()) send(Envelope.Type.PEERS, list, p.addr);
         }
 
-        // if we have no live peers but were given a bootstrap node, keep trying to join
-        if (bootstrap != null && peers.alive().isEmpty() && ticks % 2 == 0) {
-            send(Envelope.Type.HELLO, "", bootstrap);
+        // if we have no live peers, keep trying to join (bootstrap if given, else discovery)
+        if (peers.alive().isEmpty()) {
+            if (bootstrap != null && ticks % 2 == 0) send(Envelope.Type.HELLO, "", bootstrap);
+            else if (bootstrap == null && discovery != null && ticks % 5 == 0) discover();
         }
 
         // detect failed nodes (crash / force quit / network loss)
         for (PeerTable.Peer p : peers.expire()) {
             log("* " + p.label() + " has gone silent - marked as disconnected");
         }
+    }
+
+    // ------------------------------------------------------------------ discovery
+
+    /** Multicast "is the network '<name>' here?" */
+    void discover() {
+        if (discovery != null) discovery.announce(transport, new Envelope(Envelope.Type.DISCOVER, uuid, nick, network));
+    }
+
+    /** Someone on the LAN is looking for a network. If it's ours, introduce ourselves. */
+    void onDiscover(Envelope env, InetSocketAddress from) {
+        if (env.fromUuid.equals(uuid) || blocked.contains(env.fromUuid)) return;
+        if (!env.body.equals(network)) return;                     // a different chat network
+        if (peers.contains(env.fromUuid) && peers.get(env.fromUuid).alive) return;
+        log("* " + env.fromNick + " is looking for '" + network + "' - saying hello");
+        send(Envelope.Type.HELLO, "", from);
     }
 
     // ------------------------------------------------------------------ receiving
@@ -264,8 +293,16 @@ public final class Node {
                       /unblock <nick|id> heal the simulated partition
                       /rebuild           clear local data and re-fetch everything from the network
                       /junk              send a malformed packet to all peers (tests robustness)
-                      /quit              leave gracefully (Ctrl+C / kill = crash, also handled)""");
+                      /quit              leave gracefully (Ctrl+C / kill = crash, also handled)
+                      /find <text>       search the index for messages containing text (or by author)
+                      /discover          search the local network for this chat network""");
             case "/history" -> history();
+            case "/find" -> {
+                List<ChatItem> found = store.search(arg);
+                log("----- " + found.size() + " match(es) for '" + arg + "' -----");
+                for (ChatItem i : found) log("  id " + i.authorUuid.substring(0, 8) + ":" + i.seq + "  <" + i.authorNick + "> " + i.text);
+            }
+            case "/discover" -> { discover(); log("* discovery request sent"); }
             case "/peers" -> showPeers();
             case "/stats" -> log("traffic for " + nick + " (" + store.size() + " items held):\n" + transport.statsReport());
             case "/robot" -> {
@@ -299,16 +336,20 @@ public final class Node {
 
     public static void main(String[] args) throws Exception {
         if (args.length < 2) {
-            System.out.println("usage: java Node <port> <nickname> [bootstrapHost:port]");
+            System.out.println("usage: java Node <port> <nickname> [bootstrapHost:port] [--net name]");
             return;
         }
         int port = Integer.parseInt(args[0]);
         InetSocketAddress boot = null;
-        if (args.length >= 3) {
-            String[] hp = args[2].split(":");
-            boot = new InetSocketAddress(InetAddress.getByName(hp[0]), Integer.parseInt(hp[1]));
+        String net = "lobby";
+        for (int i = 2; i < args.length; i++) {
+            if (args[i].equals("--net") && i + 1 < args.length) net = args[++i];
+            else {
+                String[] hp = args[i].split(":");
+                boot = new InetSocketAddress(InetAddress.getByName(hp[0]), Integer.parseInt(hp[1]));
+            }
         }
-        Node node = new Node(port, args[1], boot);
+        Node node = new Node(port, args[1], boot, net);
         node.start();
 
         BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));

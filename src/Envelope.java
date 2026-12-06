@@ -11,7 +11,8 @@ public class Envelope {
         PEERS,
         ITEM,
         SYNC_REQ,
-        BYE
+        BYE,
+        DISCOVER
     }
 
     public final Type type;
