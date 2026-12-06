@@ -1,8 +1,9 @@
 import java.net.*;
 import java.nio.charset.StandardCharsets;
-import java.util.Scanner;
-import java.util.UUID;
+import java.text.SimpleDateFormat;
+import java.util.*;
 import java.util.concurrent.*;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class Node {
 
@@ -15,6 +16,9 @@ public class Node {
     private final InetSocketAddress bootstrap;
     private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
     private long ticks = 0;
+    private final MessageStore store = new MessageStore();
+    private final AtomicLong nextSeq = new AtomicLong(1); // my next message number
+    private long lamport = 0; // my Lamport clock (guarded by 'this')
 
     public Node(int port, String nick, InetSocketAddress bootstrap) throws SocketException {
         this.socket = new DatagramSocket(port);
@@ -105,7 +109,13 @@ public class Node {
         switch (env.type) {
             case HELLO -> send(Envelope.Type.HELLO_ACK, peers.serializeAlive(), from);
             case HELLO_ACK, PEERS -> learnPeers(env.body);
-            case ITEM -> System.out.println("<" + env.fromNick + "#" + env.fromUuid.substring(0, 8) + "> " + env.body);
+            case ITEM -> {
+                try {
+                    receiveItem(ChatItem.parse(env.body));
+                } catch (Envelope.MalformedPacketException e) {
+                    System.out.println("! dropped malformed item from " + from + " (" + e.getMessage() + ")");
+                }
+            }
             default -> { }   // HEARTBEAT: heardFrom() above already updated lastSeen
         }
     }
@@ -125,6 +135,40 @@ public class Node {
                 // bad entry in someone's list - skip it
             }
         }
+    }
+
+    // ---------------------------------------------------------------- chat items
+
+    private void post(String text) {
+        long ts;
+        synchronized (this) { ts = ++lamport; }                 // Lamport rule 1: tick before sending
+        ChatItem item = new ChatItem(uuid, nick, nextSeq.getAndIncrement(), ts,
+                System.currentTimeMillis(), text);
+        store.add(item);
+        display(item, false);
+        for (PeerTable.Peer p : peers.alive()) send(Envelope.Type.ITEM, item.serialize(), p.addr);
+    }
+
+    private void receiveItem(ChatItem item) {
+        synchronized (this) { lamport = Math.max(lamport, item.lamport); }   // Lamport rule 2
+        if (store.add(item)) {                                   // false = duplicate, ignore
+            display(item, !store.isLast(item));
+        }
+    }
+
+    private static final SimpleDateFormat TIME = new SimpleDateFormat("HH:mm:ss");
+
+    private synchronized void display(ChatItem item, boolean late) {
+        String who = item.authorUuid.equals(uuid) ? item.authorNick + " (you)" : item.authorNick;
+        System.out.println((late ? "(late) " : "") + "[" + TIME.format(new Date(item.wallMillis)) + "] <"
+                + who + "> " + item.text + "   {L=" + item.lamport + "}");
+    }
+
+    private void history() {
+        List<ChatItem> items = store.orderedItems();
+        System.out.println("----- history: " + items.size() + " items, canonical order -----");
+        for (ChatItem i : items) display(i, false);
+        System.out.println("-----");
     }
 
     // ---------------------------------------------------------------- sending
@@ -168,12 +212,13 @@ public class Node {
             String line = keyboard.nextLine();
             if (line.equals("/quit")) break;
             if (line.equals("/peers")) { node.showPeers(); continue; }
+            if (line.equals("/history")) { node.history(); continue; }
             if (line.equals("/junk")) {
                 byte[] junk = "this is not our protocol".getBytes(StandardCharsets.UTF_8);
                 for (PeerTable.Peer p : node.peers.alive()) node.sendRaw(junk, p.addr);
                 continue;
             }
-            for (PeerTable.Peer p : node.peers.alive()) node.send(Envelope.Type.ITEM, line, p.addr);
+            node.post(line);;
         }
         node.quit();
         System.out.println("bye");
