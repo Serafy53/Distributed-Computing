@@ -1,123 +1,134 @@
-import java.net.*;
+import java.io.BufferedReader;
+import java.io.InputStreamReader;
+import java.net.InetAddress;
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.text.SimpleDateFormat;
 import java.util.*;
 import java.util.concurrent.*;
 import java.util.concurrent.atomic.AtomicLong;
 
-public class Node {
+/**
+ * A peer in the chat network. Every node is identical (true peer-to-peer):
+ * any node can be the bootstrap contact for a new joiner, and any node can fail.
+ *
+ * Usage: java Node <port> <nickname> [bootstrapHost:port]
+ *
+ * How data spreads:
+ *  1. A new chat item is sent directly to every live peer (fast path).
+ *  2. Every heartbeat carries a digest (per-author highest seq held). A receiver that
+ *     is behind sends SYNC_REQ for the missing msgIds (anti-entropy / repair path).
+ *     This one mechanism handles lost packets, late joiners, rebuilds, and partition healing.
+ */
+public final class Node {
 
     static final long HEARTBEAT_MS = 1000;
-    static final int SYNC_BATCH = 100;   // max items requested in one SYNC_REQ
+    static final long PEER_GOSSIP_MS = 5000;
+    static final long DEAD_PING_MS = 5000;
+    static final int SYNC_BATCH = 100;      // max msgIds requested in one SYNC_REQ
 
-    private final String uuid = UUID.randomUUID().toString();
-    private final String nick;
-    private final DatagramSocket socket;
-    private final PeerTable peers = new PeerTable();
-    private final InetSocketAddress bootstrap;
-    private final ScheduledExecutorService timer = Executors.newSingleThreadScheduledExecutor();
-    private long ticks = 0;
-    private final MessageStore store = new MessageStore();
-    private final AtomicLong nextSeq = new AtomicLong(1); // my next message number
-    private long lamport = 0; // my Lamport clock (guarded by 'this')
+    final String uuid = UUID.randomUUID().toString();
+    final String nick;
+    final Transport transport;
+    final PeerTable peers = new PeerTable();
+    final MessageStore store = new MessageStore();
+    final Set<String> blocked = ConcurrentHashMap.newKeySet();   // simulated partition
+    final InetSocketAddress bootstrap;
 
-    public Node(int port, String nick, InetSocketAddress bootstrap) throws SocketException {
-        this.socket = new DatagramSocket(port);
+    private final AtomicLong nextSeq = new AtomicLong(1);
+    private long lamport = 0;                                   // guarded by 'this'
+    private final ScheduledExecutorService timer = Executors.newScheduledThreadPool(1);
+    private volatile ScheduledFuture<?> robotTask;
+
+    Node(int port, String nick, InetSocketAddress bootstrap) throws Exception {
         this.nick = Envelope.sanitize(nick);
+        this.transport = new Transport(port);
         this.bootstrap = bootstrap;
     }
 
-    // ---------------------------------------------------------------- startup / shutdown
+    // ------------------------------------------------------------------ lifecycle
 
-    private void start() {
-        Thread receiver = new Thread(this::receiveLoop);
-        receiver.setDaemon(true);
-        receiver.start();
-        timer.scheduleAtFixedRate(this::tick, HEARTBEAT_MS, HEARTBEAT_MS, TimeUnit.MILLISECONDS);
-        System.out.println("I am " + nick + "#" + uuid.substring(0, 8) + " on UDP port " + socket.getLocalPort());
-        if (bootstrap != null) send(Envelope.Type.HELLO, "", bootstrap);
+    void start() {
+        transport.start(this::handle);
+        timer.scheduleAtFixedRate(this::safeTick, HEARTBEAT_MS, HEARTBEAT_MS, TimeUnit.MILLISECONDS);
+        log("* node " + nick + "#" + uuid.substring(0, 8) + " listening on UDP port " + transport.localPort());
+        log("* full id: " + uuid);
+        if (bootstrap != null) {
+            log("* joining via " + bootstrap);
+            send(Envelope.Type.HELLO, "", bootstrap);
+        } else {
+            log("* started a new network (others can join via this node's address)");
+        }
+        log("* type /help for commands");
     }
 
-    private void quit() {
+    void quit() {
         for (PeerTable.Peer p : peers.alive()) send(Envelope.Type.BYE, "", p.addr);
         timer.shutdownNow();
-        socket.close();
+        transport.close();
     }
 
-    // ---------------------------------------------------------------- timer thread
+    // ------------------------------------------------------------------ periodic work
+
+    private long ticks = 0;
+
+    private void safeTick() {
+        try { tick(); } catch (RuntimeException e) { log("! timer error: " + e); }
+    }
 
     private void tick() {
-        try {
-            ticks++;
-            String digest = store.digest();
-            for (PeerTable.Peer p : peers.alive()) send(Envelope.Type.HEARTBEAT, digest, p.addr);
+        ticks++;
+        String digest = store.digest();
 
-            if (ticks % 5 == 0) {
-                String list = peers.serializeAlive();
-                for (PeerTable.Peer p : peers.alive()) send(Envelope.Type.PEERS, list, p.addr);
-                for (PeerTable.Peer p : peers.all()) if (!p.alive) send(Envelope.Type.HEARTBEAT, digest, p.addr);
-            }
+        // heartbeat (with data digest) to all live peers
+        for (PeerTable.Peer p : peers.alive()) send(Envelope.Type.HEARTBEAT, digest, p.addr);
 
-            if (bootstrap != null && peers.alive().isEmpty() && ticks % 2 == 0) {
-                send(Envelope.Type.HELLO, "", bootstrap);
-            }
+        // occasionally ping dead peers, so we notice if they come back (partition healing)
+        if (ticks % (DEAD_PING_MS / HEARTBEAT_MS) == 0) {
+            for (PeerTable.Peer p : peers.all()) if (!p.alive && !blocked.contains(p.uuid)) send(Envelope.Type.HEARTBEAT, digest, p.addr);
+        }
 
-            for (PeerTable.Peer p : peers.expire()) {
-                System.out.println("* " + p.label() + " went silent - marked disconnected");
-            }
-        } catch (Exception e) {
-            System.out.println("timer error: " + e);   // never let the timer thread die
+        // gossip our peer list so nodes discover each other
+        if (ticks % (PEER_GOSSIP_MS / HEARTBEAT_MS) == 0) {
+            String list = peers.serializeAlive();
+            for (PeerTable.Peer p : peers.alive()) send(Envelope.Type.PEERS, list, p.addr);
+        }
+
+        // if we have no live peers but were given a bootstrap node, keep trying to join
+        if (bootstrap != null && peers.alive().isEmpty() && ticks % 2 == 0) {
+            send(Envelope.Type.HELLO, "", bootstrap);
+        }
+
+        // detect failed nodes (crash / force quit / network loss)
+        for (PeerTable.Peer p : peers.expire()) {
+            log("* " + p.label() + " has gone silent - marked as disconnected");
         }
     }
 
-    // ---------------------------------------------------------------- receive thread
+    // ------------------------------------------------------------------ receiving
 
-    private void receiveLoop() {
-        byte[] buf = new byte[65507];
-        while (!socket.isClosed()) {
-            try {
-                DatagramPacket packet = new DatagramPacket(buf, buf.length);
-                socket.receive(packet);
-                InetSocketAddress from = new InetSocketAddress(packet.getAddress(), packet.getPort());
-                try {
-                    handle(Envelope.parse(packet.getData(), packet.getLength()), from);
-                } catch (Envelope.MalformedPacketException e) {
-                    System.out.println("! dropped malformed packet from " + from + " (" + e.getMessage() + ")");
-                }
-            } catch (Exception e) {
-                if (!socket.isClosed()) System.out.println("receive error: " + e);
-            }
-        }
-    }
-
-    private void handle(Envelope env, InetSocketAddress from) {
-        if (env.fromUuid.equals(uuid)) return;
+    void handle(Envelope env, InetSocketAddress from) {
+        if (env.fromUuid.equals(uuid)) return;                 // our own packet echoed back
+        if (blocked.contains(env.fromUuid)) return;           // simulated partition
 
         if (env.type == Envelope.Type.BYE) {
             PeerTable.Peer p = peers.get(env.fromUuid);
             if (p != null && p.alive) {
                 peers.markDead(env.fromUuid);
-                System.out.println("* " + p.label() + " left the chat");
+                log("* " + p.label() + " left the chat");
             }
             return;
         }
 
         switch (peers.heardFrom(env.fromUuid, Envelope.sanitize(env.fromNick), from)) {
-            case NEW -> System.out.println("* " + peers.get(env.fromUuid).label() + " joined (" + from + ")");
-            case REVIVED -> System.out.println("* " + peers.get(env.fromUuid).label() + " reconnected");
+            case NEW -> log("* " + peers.get(env.fromUuid).label() + " joined (" + from + ")");
+            case REVIVED -> log("* " + peers.get(env.fromUuid).label() + " reconnected");
             case OK -> { }
         }
 
         switch (env.type) {
             case HELLO -> send(Envelope.Type.HELLO_ACK, peers.serializeAlive(), from);
             case HELLO_ACK, PEERS -> learnPeers(env.body);
-            case ITEM -> {
-                try {
-                    receiveItem(ChatItem.parse(env.body));
-                } catch (Envelope.MalformedPacketException e) {
-                    System.out.println("! dropped malformed item from " + from + " (" + e.getMessage() + ")");
-                }
-            }
             case HEARTBEAT -> {
                 List<String> missing = store.missingFrom(env.body, SYNC_BATCH);
                 if (!missing.isEmpty()) send(Envelope.Type.SYNC_REQ, String.join(",", missing), from);
@@ -125,7 +136,16 @@ public class Node {
             case SYNC_REQ -> {
                 for (String id : env.body.split(",")) {
                     ChatItem item = store.get(id);
-                    if (item != null) send(Envelope.Type.ITEM, item.serialize(), from);
+                    if (item != null) {
+                        transport.send(new Envelope(Envelope.Type.ITEM, uuid, nick, item.serialize()), from, "ITEM(sync)");
+                    }
+                }
+            }
+            case ITEM -> {
+                try {
+                    receiveItem(ChatItem.parse(env.body));
+                } catch (Envelope.MalformedPacketException e) {
+                    log("! dropped malformed item from " + from + " (" + e.getMessage() + ")");
                 }
             }
             default -> { }
@@ -140,101 +160,167 @@ public class Node {
             try {
                 InetSocketAddress addr = new InetSocketAddress(InetAddress.getByName(f[2]), Integer.parseInt(f[3]));
                 if (peers.addIfUnknown(f[0], f[1], addr)) {
-                    System.out.println("* discovered " + f[1] + "#" + f[0].substring(0, 8) + " via gossip");
-                    send(Envelope.Type.HELLO, "", addr);
+                    log("* discovered " + f[1] + "#" + f[0].substring(0, Math.min(8, f[0].length())) + " via gossip (" + addr + ")");
+                    send(Envelope.Type.HELLO, "", addr);       // introduce ourselves
                 }
             } catch (Exception e) {
-                // bad entry in someone's list - skip it
+                // bad entry in someone's list - ignore it
             }
         }
     }
 
-    // ---------------------------------------------------------------- chat items
-
-    private void post(String text) {
-        long ts;
-        synchronized (this) { ts = ++lamport; }                 // Lamport rule 1: tick before sending
-        ChatItem item = new ChatItem(uuid, nick, nextSeq.getAndIncrement(), ts,
-                System.currentTimeMillis(), text);
-        store.add(item);
-        display(item, false);
-        for (PeerTable.Peer p : peers.alive()) send(Envelope.Type.ITEM, item.serialize(), p.addr);
-    }
-
     private void receiveItem(ChatItem item) {
-        synchronized (this) { lamport = Math.max(lamport, item.lamport); }   // Lamport rule 2
-        if (store.add(item)) {                                   // false = duplicate, ignore
+        synchronized (this) { lamport = Math.max(lamport, item.lamport); }
+        if (store.add(item)) {
             display(item, !store.isLast(item));
         }
     }
 
+    // ------------------------------------------------------------------ sending
+
+    void send(Envelope.Type type, String body, InetSocketAddress to) {
+        transport.send(new Envelope(type, uuid, nick, body), to);
+    }
+
+    void post(String text) {
+        long ts;
+        synchronized (this) { ts = ++lamport; }
+        ChatItem item = new ChatItem(uuid, nick, nextSeq.getAndIncrement(), ts, System.currentTimeMillis(),
+                text.replace("\n", " "));
+        store.add(item);
+        display(item, false);
+        Envelope env = new Envelope(Envelope.Type.ITEM, uuid, nick, item.serialize());
+        for (PeerTable.Peer p : peers.alive()) transport.send(env, p.addr, "ITEM");
+    }
+
+    // ------------------------------------------------------------------ display
+
     private static final SimpleDateFormat TIME = new SimpleDateFormat("HH:mm:ss");
 
-    private synchronized void display(ChatItem item, boolean late) {
+    static synchronized void log(String s) { System.out.println(s); }
+
+    void display(ChatItem item, boolean late) {
+        String time;
+        synchronized (TIME) { time = TIME.format(new Date(item.wallMillis)); }
         String who = item.authorUuid.equals(uuid) ? item.authorNick + " (you)" : item.authorNick;
-        System.out.println((late ? "(late) " : "") + "[" + TIME.format(new Date(item.wallMillis)) + "] <"
-                + who + "> " + item.text + "   {L=" + item.lamport + "}");
+        log((late ? "(late) " : "") + "[" + time + "] <" + who + "> " + item.text + "   {L=" + item.lamport + "}");
     }
 
-    private void history() {
+    void history() {
         List<ChatItem> items = store.orderedItems();
-        System.out.println("----- history: " + items.size() + " items, canonical order -----");
+        log("----- chat history (" + items.size() + " items, canonical order) -----");
         for (ChatItem i : items) display(i, false);
-        System.out.println("-----");
+        log("-----");
     }
 
-    // ---------------------------------------------------------------- sending
-
-    private void send(Envelope.Type type, String body, InetSocketAddress to) {
-        sendRaw(new Envelope(type, uuid, nick, body).toBytes(), to);
-    }
-
-    private void sendRaw(byte[] data, InetSocketAddress to) {
-        try {
-            socket.send(new DatagramPacket(data, data.length, to));
-        } catch (Exception e) {
-            // unreachable peer: heartbeats will notice
-        }
-    }
-
-    private void showPeers() {
+    void showPeers() {
+        log("you: " + nick + "#" + uuid.substring(0, 8) + " port " + transport.localPort());
         for (PeerTable.Peer p : peers.all()) {
             long ago = (System.currentTimeMillis() - p.lastSeen) / 1000;
-            System.out.println("  " + p.label() + "  " + p.addr + "  " + (p.alive ? "ALIVE" : "dead") + "  (heard " + ago + "s ago)");
+            log(String.format("  %-24s %-22s %s, last heard %ds ago%s", p.label(), p.addr,
+                    p.alive ? "ALIVE" : "dead ", ago, blocked.contains(p.uuid) ? " [BLOCKED]" : ""));
         }
     }
 
-    // ---------------------------------------------------------------- main
+    // ------------------------------------------------------------------ robot
+
+    private static final String[] WORDS = {"distributed", "peer", "packet", "consensus", "gossip", "node",
+            "latency", "clock", "partition", "replica", "hello", "sync", "udp", "lamport", "network"};
+
+    void robot(long periodMs) {
+        if (robotTask != null) robotTask.cancel(false);
+        if (periodMs <= 0) { robotTask = null; log("* robot off"); return; }
+        Random r = new Random();
+        robotTask = timer.scheduleAtFixedRate(() -> {
+            StringBuilder sb = new StringBuilder("[robot]");
+            for (int i = 0, n = 3 + r.nextInt(6); i < n; i++) sb.append(' ').append(WORDS[r.nextInt(WORDS.length)]);
+            post(sb.toString());
+        }, periodMs, periodMs, TimeUnit.MILLISECONDS);
+        log("* robot posting every " + periodMs + " ms");
+    }
+
+    // ------------------------------------------------------------------ console
+
+    PeerTable.Peer findPeer(String key) {
+        for (PeerTable.Peer p : peers.all()) {
+            if (p.uuid.startsWith(key) || p.nick.equalsIgnoreCase(key)) return p;
+        }
+        return null;
+    }
+
+    void command(String line) {
+        String[] parts = line.trim().split("\\s+", 2);
+        String arg = parts.length > 1 ? parts[1] : "";
+        switch (parts[0]) {
+            case "/help" -> log("""
+                    commands:
+                      <text>             send a chat message
+                      /history           redraw all messages from local data, in canonical order
+                      /peers             list known nodes and their status
+                      /stats             traffic statistics and synchronisation overhead
+                      /robot <ms>|off    automatically post random messages
+                      /drop <percent>    simulate an unreliable network (drop outgoing packets)
+                      /block <nick|id>   simulate a partition from that node (ignore + don't send)
+                      /unblock <nick|id> heal the simulated partition
+                      /rebuild           clear local data and re-fetch everything from the network
+                      /junk              send a malformed packet to all peers (tests robustness)
+                      /quit              leave gracefully (Ctrl+C / kill = crash, also handled)""");
+            case "/history" -> history();
+            case "/peers" -> showPeers();
+            case "/stats" -> log("traffic for " + nick + " (" + store.size() + " items held):\n" + transport.statsReport());
+            case "/robot" -> {
+                try { robot(arg.equals("off") ? 0 : Long.parseLong(arg.isEmpty() ? "2000" : arg)); }
+                catch (NumberFormatException e) { log("usage: /robot <ms>|off"); }
+            }
+            case "/drop" -> {
+                try { transport.setDropPercent(Integer.parseInt(arg)); log("* dropping " + transport.getDropPercent() + "% of outgoing packets"); }
+                catch (NumberFormatException e) { log("usage: /drop <percent>"); }
+            }
+            case "/block", "/unblock" -> {
+                PeerTable.Peer p = findPeer(arg);
+                if (p == null) { log("no such peer: " + arg); break; }
+                if (parts[0].equals("/block")) { blocked.add(p.uuid); peers.markDead(p.uuid); log("* partitioned from " + p.label()); }
+                else { blocked.remove(p.uuid); log("* partition from " + p.label() + " healed"); }
+            }
+            case "/rebuild" -> {
+                store.clear();
+                log("* local data cleared - rebuilding from network via sync...");
+            }
+            case "/junk" -> {
+                byte[] junk = "this is not a valid packet \u0000\u0001".getBytes(StandardCharsets.UTF_8);
+                for (PeerTable.Peer p : peers.alive()) transport.sendRaw(junk, p.addr, "JUNK");
+                log("* sent junk packet to " + peers.alive().size() + " peers");
+            }
+            default -> log("unknown command, try /help");
+        }
+    }
+
+    // ------------------------------------------------------------------ main
 
     public static void main(String[] args) throws Exception {
         if (args.length < 2) {
-            System.out.println("usage: java Node <port> <nickname> [peerHost:peerPort]");
+            System.out.println("usage: java Node <port> <nickname> [bootstrapHost:port]");
             return;
         }
+        int port = Integer.parseInt(args[0]);
         InetSocketAddress boot = null;
-        if (args.length > 2) {
+        if (args.length >= 3) {
             String[] hp = args[2].split(":");
             boot = new InetSocketAddress(InetAddress.getByName(hp[0]), Integer.parseInt(hp[1]));
         }
-        Node node = new Node(Integer.parseInt(args[0]), args[1], boot);
+        Node node = new Node(port, args[1], boot);
         node.start();
 
-        Scanner keyboard = new Scanner(System.in);
-        while (keyboard.hasNextLine()) {
-            String line = keyboard.nextLine();
+        BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
+        String line;
+        while ((line = in.readLine()) != null) {
+            if (line.isBlank()) continue;
             if (line.equals("/quit")) break;
-            if (line.equals("/peers")) { node.showPeers(); continue; }
-            if (line.equals("/history")) { node.history(); continue; }
-            if (line.equals("/rebuild")) { node.store.clear(); System.out.println("* local data cleared - rebuilding from network..."); continue; }
-            if (line.equals("/junk")) {
-                byte[] junk = "this is not our protocol".getBytes(StandardCharsets.UTF_8);
-                for (PeerTable.Peer p : node.peers.alive()) node.sendRaw(junk, p.addr);
-                continue;
-            }
-            node.post(line);;
+            if (line.startsWith("/")) node.command(line);
+            else node.post(line);
         }
         node.quit();
-        System.out.println("bye");
+        log("* bye");
         System.exit(0);
     }
 }
