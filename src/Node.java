@@ -8,6 +8,7 @@ import java.util.concurrent.atomic.AtomicLong;
 public class Node {
 
     static final long HEARTBEAT_MS = 1000;
+    static final int SYNC_BATCH = 100;   // max items requested in one SYNC_REQ
 
     private final String uuid = UUID.randomUUID().toString();
     private final String nick;
@@ -48,12 +49,13 @@ public class Node {
     private void tick() {
         try {
             ticks++;
-            for (PeerTable.Peer p : peers.alive()) send(Envelope.Type.HEARTBEAT, "", p.addr);
+            String digest = store.digest();
+            for (PeerTable.Peer p : peers.alive()) send(Envelope.Type.HEARTBEAT, digest, p.addr);
 
             if (ticks % 5 == 0) {
                 String list = peers.serializeAlive();
                 for (PeerTable.Peer p : peers.alive()) send(Envelope.Type.PEERS, list, p.addr);
-                for (PeerTable.Peer p : peers.all()) if (!p.alive) send(Envelope.Type.HEARTBEAT, "", p.addr);
+                for (PeerTable.Peer p : peers.all()) if (!p.alive) send(Envelope.Type.HEARTBEAT, digest, p.addr);
             }
 
             if (bootstrap != null && peers.alive().isEmpty() && ticks % 2 == 0) {
@@ -116,7 +118,17 @@ public class Node {
                     System.out.println("! dropped malformed item from " + from + " (" + e.getMessage() + ")");
                 }
             }
-            default -> { }   // HEARTBEAT: heardFrom() above already updated lastSeen
+            case HEARTBEAT -> {
+                List<String> missing = store.missingFrom(env.body, SYNC_BATCH);
+                if (!missing.isEmpty()) send(Envelope.Type.SYNC_REQ, String.join(",", missing), from);
+            }
+            case SYNC_REQ -> {
+                for (String id : env.body.split(",")) {
+                    ChatItem item = store.get(id);
+                    if (item != null) send(Envelope.Type.ITEM, item.serialize(), from);
+                }
+            }
+            default -> { }
         }
     }
 
@@ -213,6 +225,7 @@ public class Node {
             if (line.equals("/quit")) break;
             if (line.equals("/peers")) { node.showPeers(); continue; }
             if (line.equals("/history")) { node.history(); continue; }
+            if (line.equals("/rebuild")) { node.store.clear(); System.out.println("* local data cleared - rebuilding from network..."); continue; }
             if (line.equals("/junk")) {
                 byte[] junk = "this is not our protocol".getBytes(StandardCharsets.UTF_8);
                 for (PeerTable.Peer p : node.peers.alive()) node.sendRaw(junk, p.addr);
