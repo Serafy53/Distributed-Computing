@@ -6,6 +6,15 @@ import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.BiConsumer;
 
+/**
+ * The bottom of our middleware: a single UDP socket used for both sending and receiving
+ * (so the source port of everything we send is our listening port, and peers can reply to it).
+ *
+ * Also provides:
+ *  - failure simulation: randomly drop a percentage of outgoing packets
+ *  - statistics: packets/bytes per message category, used to measure synchronisation cost
+ *  - malformed packet handling: bad packets are counted and dropped, never crash the node
+ */
 public final class Transport {
 
     private final DatagramSocket socket;
@@ -19,6 +28,8 @@ public final class Transport {
 
     public Transport(int port) throws SocketException {
         socket = new DatagramSocket(port);
+        socket.setReceiveBufferSize(4 * 1024 * 1024);   // room for bursts of file chunks (Windows default is tiny)
+        socket.setSendBufferSize(4 * 1024 * 1024);
     }
 
     public int localPort() { return socket.getLocalPort(); }
@@ -37,19 +48,20 @@ public final class Transport {
 
     public void send(Envelope env, InetSocketAddress to) { send(env, to, env.type.name()); }
 
+    /** Bypasses the envelope - used to deliberately send junk for testing. */
     public void sendRaw(byte[] data, InetSocketAddress to, String label) {
         try {
             socket.send(new DatagramPacket(data, data.length, to));
             record(sentStats, label, data.length);
         } catch (IOException e) {
-            // unreachable peer must not crash us; heartbeats handle liveness
+            // An unreachable peer must not crash us; liveness is handled by heartbeats.
         }
     }
 
     /** Starts the receive loop on a daemon thread. Handler gets every valid envelope. */
     public void start(BiConsumer<Envelope, InetSocketAddress> handler) {
         Thread t = new Thread(() -> {
-            byte[] buf = new byte[65507];
+            byte[] buf = new byte[65507];   // max UDP payload
             while (!socket.isClosed()) {
                 DatagramPacket packet = new DatagramPacket(buf, buf.length);
                 try {
@@ -67,7 +79,8 @@ public final class Transport {
                     malformed.incrementAndGet();
                     Node.log("! dropped malformed packet from " + from + " (" + e.getMessage() + ")");
                 } catch (RuntimeException e) {
-                    malformed.incrementAndGet();      // a bug handling one packet must not kill the loop
+                    // A bug in handling one packet must never kill the receive loop.
+                    malformed.incrementAndGet();
                     Node.log("! error handling packet from " + from + ": " + e);
                 }
             }

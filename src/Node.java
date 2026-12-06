@@ -3,6 +3,8 @@ import java.io.InputStreamReader;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.text.SimpleDateFormat;
 import java.util.*;
 import java.util.concurrent.*;
@@ -12,7 +14,7 @@ import java.util.concurrent.atomic.AtomicLong;
  * A peer in the chat network. Every node is identical (true peer-to-peer):
  * any node can be the bootstrap contact for a new joiner, and any node can fail.
  *
- * Usage: java Node <port> <nickname> [bootstrapHost:port]
+ * Usage: java Node <port> <nickname> [bootstrapHost:port] [--net name]
  *
  * How data spreads:
  *  1. A new chat item is sent directly to every live peer (fast path).
@@ -25,17 +27,18 @@ public final class Node {
     static final long HEARTBEAT_MS = 1000;
     static final long PEER_GOSSIP_MS = 5000;
     static final long DEAD_PING_MS = 5000;
-    static final int SYNC_BATCH = 100; // max msgIds requested in one SYNC_REQ
+    static final int SYNC_BATCH = 100;      // max msgIds requested in one SYNC_REQ
 
     final String uuid = UUID.randomUUID().toString();
     final String nick;
     final Transport transport;
     final PeerTable peers = new PeerTable();
     final MessageStore store = new MessageStore();
-    final Set<String> blocked = ConcurrentHashMap.newKeySet(); // simulated partition
+    final Set<String> blocked = ConcurrentHashMap.newKeySet();   // simulated partition
     final InetSocketAddress bootstrap;
-    final String network; // chat network name
-    Discovery discovery; // null if multicast unavailable
+    final String network;                                         // chat network name
+    Discovery discovery;                                          // null if multicast unavailable
+    final FileTransfers files;
 
     private final AtomicLong nextSeq = new AtomicLong(1);
     private long lamport = 0;                                   // guarded by 'this'
@@ -47,6 +50,7 @@ public final class Node {
         this.transport = new Transport(port);
         this.bootstrap = bootstrap;
         this.network = Envelope.sanitize(network);
+        this.files = new FileTransfers(this.nick, port);
     }
 
     // ------------------------------------------------------------------ lifecycle
@@ -201,7 +205,18 @@ public final class Node {
     private void receiveItem(ChatItem item) {
         synchronized (this) { lamport = Math.max(lamport, item.lamport); }
         if (store.add(item)) {
-            display(item, !store.isLast(item));
+            if (item.kind != ChatItem.Kind.CHUNK) display(item, !store.isLatestVisible(item));
+            feedFiles(item);
+        }
+    }
+
+    /** Pass FILE/CHUNK items to the file reassembler and report completed files. */
+    private void feedFiles(ChatItem item) {
+        try {
+            String msg = files.accept(item);
+            if (msg != null) log(msg);
+        } catch (Envelope.MalformedPacketException e) {
+            log("! dropped malformed file item (" + e.getMessage() + ")");
         }
     }
 
@@ -212,14 +227,48 @@ public final class Node {
     }
 
     void post(String text) {
+        postItem(ChatItem.Kind.TEXT, text.replace("\n", " "));
+    }
+
+    /** Create a new data item of any kind, store it, show it, and send it to every live peer. */
+    ChatItem postItem(ChatItem.Kind kind, String text) {
         long ts;
         synchronized (this) { ts = ++lamport; }
-        ChatItem item = new ChatItem(uuid, nick, nextSeq.getAndIncrement(), ts, System.currentTimeMillis(),
-                text.replace("\n", " "));
+        ChatItem item = new ChatItem(uuid, nick, nextSeq.getAndIncrement(), ts, System.currentTimeMillis(), kind, text);
         store.add(item);
-        display(item, false);
+        if (kind != ChatItem.Kind.CHUNK) display(item, false);
         Envelope env = new Envelope(Envelope.Type.ITEM, uuid, nick, item.serialize());
         for (PeerTable.Peer p : peers.alive()) transport.send(env, p.addr, "ITEM");
+        return item;
+    }
+
+    /** Share a file: one FILE item describing it, then CHUNK items. Runs in the background. */
+    void sendFile(String path) {
+        byte[] data;
+        try {
+            data = Files.readAllBytes(Path.of(path));
+        } catch (Exception e) {
+            log("! cannot read file '" + path + "': " + e.getMessage());
+            return;
+        }
+        new Thread(() -> {
+            try {
+                int n = (data.length + FileTransfers.CHUNK_BYTES - 1) / FileTransfers.CHUNK_BYTES;
+                String name = Path.of(path).getFileName().toString();
+                ChatItem fileItem = postItem(ChatItem.Kind.FILE,
+                        FileTransfers.fileItemText(name, data.length, n, FileTransfers.sha256(data)));
+                feedFiles(fileItem);
+                for (int i = 0; i < n; i++) {
+                    int off = i * FileTransfers.CHUNK_BYTES;
+                    int len = Math.min(FileTransfers.CHUNK_BYTES, data.length - off);
+                    feedFiles(postItem(ChatItem.Kind.CHUNK, FileTransfers.chunkItemText(fileItem.msgId(), i, data, off, len)));
+                    Thread.sleep(2);                              // pace the burst so receivers keep up
+                }
+                log("* finished sending '" + name + "' (" + n + " chunks) - sync will repair any losses");
+            } catch (Exception e) {
+                log("! file send failed: " + e);
+            }
+        }, "file-send").start();
     }
 
     // ------------------------------------------------------------------ display
@@ -232,14 +281,20 @@ public final class Node {
         String time;
         synchronized (TIME) { time = TIME.format(new Date(item.wallMillis)); }
         String who = item.authorUuid.equals(uuid) ? item.authorNick + " (you)" : item.authorNick;
-        log((late ? "(late) " : "") + "[" + time + "] <" + who + "> " + item.text + "   {L=" + item.lamport + "}");
+        String content = item.text;
+        if (item.kind == ChatItem.Kind.FILE) {
+            String[] f = item.text.split("\\|");
+            content = f.length >= 3 ? "shared file '" + f[0] + "' (" + f[1] + " bytes, " + f[2] + " chunks)" : "shared a file";
+        }
+        log((late ? "(late) " : "") + "[" + time + "] <" + who + "> " + content + "   {L=" + item.lamport + "}");
     }
 
     void history() {
         List<ChatItem> items = store.orderedItems();
         log("----- chat history (" + items.size() + " items, canonical order) -----");
-        for (ChatItem i : items) display(i, false);
-        log("-----");
+        int shown = 0;
+        for (ChatItem i : items) if (i.kind != ChatItem.Kind.CHUNK) { display(i, false); shown++; }
+        log("----- (" + shown + " messages/files shown, " + (items.size() - shown) + " file chunks hidden)");
     }
 
     void showPeers() {
@@ -285,6 +340,10 @@ public final class Node {
                     commands:
                       <text>             send a chat message
                       /history           redraw all messages from local data, in canonical order
+                      /find <text>       search the index for messages containing text (or by author)
+                      /discover          search the local network for this chat network
+                      /send <path>       share a file with the network (peer-to-peer, chunked)
+                      /files             show files and transfer progress
                       /peers             list known nodes and their status
                       /stats             traffic statistics and synchronisation overhead
                       /robot <ms>|off    automatically post random messages
@@ -293,9 +352,7 @@ public final class Node {
                       /unblock <nick|id> heal the simulated partition
                       /rebuild           clear local data and re-fetch everything from the network
                       /junk              send a malformed packet to all peers (tests robustness)
-                      /quit              leave gracefully (Ctrl+C / kill = crash, also handled)
-                      /find <text>       search the index for messages containing text (or by author)
-                      /discover          search the local network for this chat network""");
+                      /quit              leave gracefully (Ctrl+C / kill = crash, also handled)""");
             case "/history" -> history();
             case "/find" -> {
                 List<ChatItem> found = store.search(arg);
@@ -319,8 +376,11 @@ public final class Node {
                 if (parts[0].equals("/block")) { blocked.add(p.uuid); peers.markDead(p.uuid); log("* partitioned from " + p.label()); }
                 else { blocked.remove(p.uuid); log("* partition from " + p.label() + " healed"); }
             }
+            case "/send" -> sendFile(arg);
+            case "/files" -> { log("files known to this node:"); for (String l : files.status()) log(l); }
             case "/rebuild" -> {
                 store.clear();
+                files.clear();
                 log("* local data cleared - rebuilding from network via sync...");
             }
             case "/junk" -> {
@@ -339,17 +399,31 @@ public final class Node {
             System.out.println("usage: java Node <port> <nickname> [bootstrapHost:port] [--net name]");
             return;
         }
-        int port = Integer.parseInt(args[0]);
+        int port;
         InetSocketAddress boot = null;
         String net = "lobby";
-        for (int i = 2; i < args.length; i++) {
-            if (args[i].equals("--net") && i + 1 < args.length) net = args[++i];
-            else {
-                String[] hp = args[i].split(":");
-                boot = new InetSocketAddress(InetAddress.getByName(hp[0]), Integer.parseInt(hp[1]));
+        try {
+            port = Integer.parseInt(args[0]);
+            for (int i = 2; i < args.length; i++) {
+                if (args[i].equals("--net") && i + 1 < args.length) net = args[++i];
+                else {
+                    String[] hp = args[i].split(":");
+                    if (hp.length != 2) throw new IllegalArgumentException("bootstrap must be host:port, got '" + args[i] + "'");
+                    boot = new InetSocketAddress(InetAddress.getByName(hp[0]), Integer.parseInt(hp[1]));
+                }
             }
+        } catch (Exception e) {
+            System.out.println("bad arguments: " + e.getMessage());
+            System.out.println("usage: java Node <port> <nickname> [bootstrapHost:port] [--net name]");
+            return;
         }
-        Node node = new Node(port, args[1], boot, net);
+        Node node;
+        try {
+            node = new Node(port, args[1], boot, net);
+        } catch (java.net.BindException e) {
+            System.out.println("port " + port + " is already in use - pick another");
+            return;
+        }
         node.start();
 
         BufferedReader in = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8));
