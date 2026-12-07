@@ -28,6 +28,7 @@ public final class Node {
     static final long PEER_GOSSIP_MS = 5000;
     static final long DEAD_PING_MS = 5000;
     static final int SYNC_BATCH = 100;      // max msgIds requested in one SYNC_REQ
+    static final long REQUEST_TIMEOUT_MS = 1500;  // don't re-ask for an item for this long
 
     final String uuid = UUID.randomUUID().toString();
     final String nick;
@@ -39,7 +40,10 @@ public final class Node {
     final String network;                                         // chat network name
     Discovery discovery;                                          // null if multicast unavailable
     final FileTransfers files;
-    WebInterface web;
+    WebInterface web;                                             // external HTTP interface, null if off
+
+    /** msgId -> when we last asked for it. Stops us asking twice (or asking two peers) for the same item. */
+    private final Map<String, Long> requested = new ConcurrentHashMap<>();
 
     private final AtomicLong nextSeq = new AtomicLong(1);
     private long lamport = 0;                                   // guarded by 'this'
@@ -118,6 +122,10 @@ public final class Node {
             else if (bootstrap == null && discovery != null && ticks % 5 == 0) discover();
         }
 
+        // forget old outstanding requests (so a lost reply gets re-requested)
+        long now = System.currentTimeMillis();
+        requested.values().removeIf(t -> now - t > REQUEST_TIMEOUT_MS);
+
         // detect failed nodes (crash / force quit / network loss)
         for (PeerTable.Peer p : peers.expire()) {
             log("* " + p.label() + " has gone silent - marked as disconnected");
@@ -164,16 +172,17 @@ public final class Node {
         switch (env.type) {
             case HELLO -> send(Envelope.Type.HELLO_ACK, peers.serializeAlive(), from);
             case HELLO_ACK, PEERS -> learnPeers(env.body);
-            case HEARTBEAT -> {
-                List<String> missing = store.missingFrom(env.body, SYNC_BATCH);
-                if (!missing.isEmpty()) send(Envelope.Type.SYNC_REQ, String.join(",", missing), from);
-            }
+            case HEARTBEAT -> requestMissing(env.body, from);
             case SYNC_REQ -> {
-                for (String id : env.body.split(",")) {
-                    ChatItem item = store.get(id);
-                    if (item != null) {
-                        transport.send(new Envelope(Envelope.Type.ITEM, uuid, nick, item.serialize()), from, "ITEM(sync)");
+                try {
+                    for (String id : SyncRanges.decode(env.body, 10 * SYNC_BATCH)) {
+                        ChatItem item = store.get(id);
+                        if (item != null) {
+                            transport.send(new Envelope(Envelope.Type.ITEM, uuid, nick, item.serialize()), from, "ITEM(sync)");
+                        }
                     }
+                } catch (Envelope.MalformedPacketException e) {
+                    log("! dropped malformed sync request from " + from + " (" + e.getMessage() + ")");
                 }
             }
             case ITEM -> {
@@ -185,6 +194,24 @@ public final class Node {
             }
             default -> { }
         }
+    }
+
+    /**
+     * Compare a peer's digest with our store and ask for what we lack - but never for an item we
+     * already asked for in the last few seconds (its reply may still be on the way, possibly from
+     * a different peer). If a reply really was lost, the request times out and is asked again.
+     */
+    private void requestMissing(String digest, InetSocketAddress from) {
+        long now = System.currentTimeMillis();
+        List<String> ask = new ArrayList<>();
+        for (String id : store.missingFrom(digest, 20 * SYNC_BATCH)) {
+            Long last = requested.get(id);
+            if (last != null && now - last < REQUEST_TIMEOUT_MS) continue;    // already in flight
+            ask.add(id);
+            requested.put(id, now);
+            if (ask.size() == SYNC_BATCH) break;
+        }
+        if (!ask.isEmpty()) send(Envelope.Type.SYNC_REQ, SyncRanges.encode(ask), from);
     }
 
     private void learnPeers(String list) {
@@ -206,6 +233,7 @@ public final class Node {
 
     private void receiveItem(ChatItem item) {
         synchronized (this) { lamport = Math.max(lamport, item.lamport); }
+        requested.remove(item.msgId());
         if (store.add(item)) {
             if (item.kind != ChatItem.Kind.CHUNK) display(item, !store.isLatestVisible(item));
             feedFiles(item);
@@ -346,6 +374,7 @@ public final class Node {
                       /discover          search the local network for this chat network
                       /send <path>       share a file with the network (peer-to-peer, chunked)
                       /files             show files and transfer progress
+                      /web <port>|off    external interface: web page + HTTP API for posting
                       /peers             list known nodes and their status
                       /stats             traffic statistics and synchronisation overhead
                       /robot <ms>|off    automatically post random messages
@@ -354,7 +383,6 @@ public final class Node {
                       /unblock <nick|id> heal the simulated partition
                       /rebuild           clear local data and re-fetch everything from the network
                       /junk              send a malformed packet to all peers (tests robustness)
-                      /web <port>|off    external interface: web page + HTTP API for posting
                       /quit              leave gracefully (Ctrl+C / kill = crash, also handled)""");
             case "/history" -> history();
             case "/find" -> {
@@ -395,6 +423,7 @@ public final class Node {
             case "/rebuild" -> {
                 store.clear();
                 files.clear();
+                requested.clear();
                 log("* local data cleared - rebuilding from network via sync...");
             }
             case "/junk" -> {
