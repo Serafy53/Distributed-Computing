@@ -39,6 +39,7 @@ public final class Node {
     final String network;                                         // chat network name
     Discovery discovery;                                          // null if multicast unavailable
     final FileTransfers files;
+    WebInterface web;
 
     private final AtomicLong nextSeq = new AtomicLong(1);
     private long lamport = 0;                                   // guarded by 'this'
@@ -80,6 +81,7 @@ public final class Node {
     void quit() {
         for (PeerTable.Peer p : peers.alive()) send(Envelope.Type.BYE, "", p.addr);
         if (discovery != null) discovery.close();
+        if (web != null) web.stop();
         timer.shutdownNow();
         transport.close();
     }
@@ -352,6 +354,7 @@ public final class Node {
                       /unblock <nick|id> heal the simulated partition
                       /rebuild           clear local data and re-fetch everything from the network
                       /junk              send a malformed packet to all peers (tests robustness)
+                      /web <port>|off    external interface: web page + HTTP API for posting
                       /quit              leave gracefully (Ctrl+C / kill = crash, also handled)""");
             case "/history" -> history();
             case "/find" -> {
@@ -375,6 +378,17 @@ public final class Node {
                 if (p == null) { log("no such peer: " + arg); break; }
                 if (parts[0].equals("/block")) { blocked.add(p.uuid); peers.markDead(p.uuid); log("* partitioned from " + p.label()); }
                 else { blocked.remove(p.uuid); log("* partition from " + p.label() + " healed"); }
+            }
+            case "/web" -> {
+                if (web != null) { web.stop(); web = null; log("* web interface stopped"); }
+                if (arg.equals("off")) break;
+                try {
+                    int p = Integer.parseInt(arg.isEmpty() ? "8080" : arg);
+                    web = new WebInterface(this, p);
+                    log("* web interface on http://localhost:" + p + "/  (POST /post, GET /messages)");
+                } catch (Exception e) {
+                    log("! could not start web interface: " + e.getMessage());
+                }
             }
             case "/send" -> sendFile(arg);
             case "/files" -> { log("files known to this node:"); for (String l : files.status()) log(l); }
